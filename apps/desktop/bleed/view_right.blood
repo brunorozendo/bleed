@@ -1738,12 +1738,27 @@ priv fn vr_code(u: DesktopApp, a: editor.App, mut v: ui.View<DesktopMsg>) {
         kt_icon_btn(u, mut v, "agent", "agents", "Copy for agent", .Ed(.CopyForAgent))
         kt_icon_btn(u, mut v, "copy", if a.dev_code_copied { "check" } else { "copy" }, if a.dev_code_copied { "Copied" } else { "Copy code" }, .Ed(.CopyDevCode))
     }) { mut v =>
-        // Seven languages take two rows at 240 pt, so none hides past the edge.
-        let first = if u.layout.right_w >= 400.0 { 7u32 } else { 4u32 }
+        // The tabs flow into as many rows as the panel's width needs, so no label is cut: three rows
+        // at 240 pt. A selected tab is in the medium face, the wider of the two.
+        let tab_font = ui.Font.sized(TEXT_BODY_PT, u.k.f_med)
+        let room = u.layout.right_w - 16.0
+        let starts: Vec<u32> = [0u32]
+        let used: f32 = 0.0
+        for i in 0u32..8u32 {
+            let tw = v.measure_text(editor.CodeLang.from_index(i).label(), tab_font) + 16.0
+            if used > 0.0 && used + 4.0 + tw > room {
+                starts.push(i)
+                used = tw
+            } else {
+                used = if used > 0.0 { used + 4.0 + tw } else { tw }
+            }
+        }
+        starts.push(8u32)
         v.col("langs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: kt_pad(8.0, 0.0, 8.0, 8.0) }) { mut v =>
-            for r in 0u32..(if first == 7u32 { 1u32 } else { 2u32 }) {
-                let (from, to) = if r == 0u32 { (0u32, first) } else { (first, 7u32) }
-                v.row_ix(r.to_u64(), ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 4.0 }) { mut v =>
+            for r in 0u64..(starts.len() - 1u64) {
+                let from = starts[r]
+                let to = starts[r + 1u64]
+                v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 4.0 }) { mut v =>
                     for i in from..to {
                         let l = editor.CodeLang.from_index(i)
                         kt_tab(u, mut v, "l$i", l.label(), a.code_lang == l, .Ed(.SetCodeLang(i)))

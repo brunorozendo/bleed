@@ -1,5 +1,5 @@
 /// Code mode code generation: CSS, Tailwind CSS v4, React TSX, SwiftUI, Blood 0.0.25 `pkg/ui`,
-/// and unified `gen_code` dispatcher.
+/// and unified `gen_code` dispatcher. Jetpack Compose is in `codegen_compose.blood`.
 namespace codec
 
 priv fn cg_pascal_ident(name: str, fallback: str) -> str {
@@ -1637,6 +1637,7 @@ priv fn cg_dispatch(d: doc.Doc, id: geom.NodeId, lang: str, max_nodes: u32, mut 
         "tailwind" | "tw" => cg_gen_tailwind_limited(d, id, max_nodes),
         "react" | "tsx" | "jsx" => cg_gen_react_limited(d, id, max_nodes),
         "swiftui" | "swift" => cg_gen_swiftui_limited(d, id, max_nodes, mut warns),
+        "compose" | "android" | "kotlin" => cg_gen_compose_limited(d, id, max_nodes, mut warns),
         "blood" | "blood-ui" | "blood_ui" => cg_gen_blood_ui_limited(d, id, max_nodes, mut warns),
         "tokens" | "css-vars" | "css_vars" => export_css_vars(d),
         "dtcg" => export_dtcg(d),
@@ -1645,7 +1646,7 @@ priv fn cg_dispatch(d: doc.Doc, id: geom.NodeId, lang: str, max_nodes: u32, mut 
 }
 
 /// Generates code for `id` in the requested target language:
-/// `"css" | "html" | "tailwind" | "react" | "swiftui" | "blood" | "tokens"`.
+/// `"css" | "html" | "tailwind" | "react" | "swiftui" | "compose" | "blood" | "tokens"`.
 pub fn gen_code(d: doc.Doc, id: geom.NodeId, lang: str) -> str {
     gen_code_limited(d, id, lang, 0u32)
 }
@@ -1833,7 +1834,7 @@ test "gen_code_limited truncates cleanly and matches gen_code at 0" {
     tail.x = 30.0; tail.y = 140.0; tail.w = 50.0; tail.h = 20.0
     let _ = d.add_node(bid, move tail)
 
-    let langs: [str; 8] = ["css", "html", "tailwind", "react", "swiftui", "blood", "tokens", "dtcg"]
+    let langs: [str; 9] = ["css", "html", "tailwind", "react", "swiftui", "compose", "blood", "tokens", "dtcg"]
     for i in 0u64..langs.len() {
         let full = gen_code(d, bid, langs[i])
         assert gen_code_limited(d, bid, langs[i], 0u32) == full

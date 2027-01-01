@@ -729,7 +729,7 @@ E~import.html~Import HTML/CSS markup into editable Bleed nodes.~{"type":"object"
 E~import.dtcg~Import W3C DTCG design tokens JSON into document variables.~{"type":"object","properties":{"json":{"type":"string"}},"required":["json"]}
 R~export.svg~Export one or more nodes (or active page) as SVG markup.~{"type":"object","properties":{"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}},"page_id":{"type":"string"}}}
 R~export.html~Export a node (or active page) as HTML/CSS.~{"type":"object","properties":{"id":{"type":"string"},"standalone":{"type":"boolean"}}}
-R~export.code~Generate code for a node: css, html, tailwind, react, swiftui, blood, or tokens.~{"type":"object","properties":{"id":{"type":"string"},"lang":{"type":"string","enum":["css","html","tailwind","react","swiftui","blood","tokens","dtcg"]}}}
+R~export.code~Generate code for a node: css, html, tailwind, react, swiftui, compose, blood, or tokens.~{"type":"object","properties":{"id":{"type":"string"},"lang":{"type":"string","enum":["css","html","tailwind","react","swiftui","compose","blood","tokens","dtcg"]}}}
 R~export.dtcg~Export document variables as W3C DTCG JSON.~~0
 R~export.css_vars~Export document variables as CSS custom properties.~~0
 R~export.json~Export the full document (or a single node) as canonical Bleed JSON.~{"type":"object","properties":{"id":{"type":"string"}}}

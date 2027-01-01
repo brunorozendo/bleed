@@ -2305,7 +2305,7 @@ priv fn vr_code(a: App, mut v: web.View<Msg>) {
             v.data("wrap", "true")
             v.role("tablist")
             v.aria_label("Code language")
-            for i in 0u32..7u32 {
+            for i in 0u32..8u32 {
                 let l = CodeLang.from_index(i)
                 uikit.tab(mut v, l.label(), a.code_lang == l, .SetCodeLang(i))
             }
@@ -2318,8 +2318,8 @@ priv fn vr_code(a: App, mut v: web.View<Msg>) {
             v.class("bd-code")
             v.tabindex("0")
             v.aria_label("${a.code_lang.label()} code")
-            // Deeply indented code would wrap to slivers, so those two languages scroll sideways instead.
-            if !(a.code_lang is .SwiftUi || a.code_lang is .BloodUi) { v.data("wrap", "true") }
+            // Deeply indented code would wrap to slivers, so those three languages scroll sideways instead.
+            if !(a.code_lang is .SwiftUi || a.code_lang is .Compose || a.code_lang is .BloodUi) { v.data("wrap", "true") }
             vr_code_text(mut v, a.dev_code_cache, a.code_lang)
             v.close()
         }
@@ -2332,7 +2332,7 @@ priv const VR_CODE_COLORED: u64 = 8192u64
 priv fn vr_code_keyword(word: str) -> bool {
     match word {
         "import" | "export" | "function" | "return" | "const" | "let" | "var" | "interface" | "type" | "struct"
-        | "some" | "func" | "pub" | "fn" | "mut" | "if" | "else" | "for" | "in" | "match" | "from" | "default"
+        | "some" | "func" | "fun" | "val" | "private" | "pub" | "fn" | "mut" | "if" | "else" | "for" | "in" | "match" | "from" | "default"
         | "true" | "false" | "nil" | "null" | "self" | "namespace" => true,
         _ => false,
     }

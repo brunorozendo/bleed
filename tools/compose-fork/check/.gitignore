@@ -1,0 +1,6 @@
+build/
+.gradle/
+local.properties
+lib/build/
+lib/src/main/kotlin/
+lib/src/test/kotlin/RenderTest.kt
