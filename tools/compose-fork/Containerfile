@@ -1,0 +1,24 @@
+# Dev image for building a local Bleed fork: the builder stage of Bleed's own Dockerfile, without the sources,
+# plus what the Linux desktop app links (the NEEDED list of the released bleed-desktop).
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl git clang lld binutils brotli gzip xz-utils perl util-linux file \
+      python3 pkg-config libstdc++-13-dev \
+      libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev \
+      libharfbuzz-dev libfontconfig-dev libfreetype-dev libpango1.0-dev libcairo2-dev libglib2.0-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    archive="blood-0.0.25-linux-x86_64.tar.gz"; \
+    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.25/${archive}" -o "/tmp/${archive}"; \
+    printf '%s  %s\n' "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84" "/tmp/${archive}" | sha256sum -c -; \
+    mkdir -p /opt/blood; tar -xzf "/tmp/${archive}" -C /opt/blood; rm -f "/tmp/${archive}"; \
+    test -x /opt/blood/blood && test -s /opt/blood/std-store/sysroot.k2; /opt/blood/blood --version
+RUN set -eu; \
+    archive="binaryen-version_133-x86_64-linux.tar.gz"; \
+    curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_133/${archive}" -o "/tmp/${archive}"; \
+    printf '%s  %s\n' "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489" "/tmp/${archive}" | sha256sum -c -; \
+    mkdir -p /opt/binaryen; tar -xzf "/tmp/${archive}" -C /opt/binaryen --strip-components=1; rm -f "/tmp/${archive}"; \
+    /opt/binaryen/bin/wasm-opt --version
+ENV PATH="/opt/blood:/opt/binaryen/bin:${PATH}" BLOOD_TOOLCHAIN=local BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld BLOOD_BIN=/opt/blood/blood
+WORKDIR /src

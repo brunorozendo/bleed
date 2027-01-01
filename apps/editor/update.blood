@@ -1110,6 +1110,7 @@ pub fn refresh_dev_code(mut a: App) {
         .Tailwind => "tailwind",
         .React => "react",
         .SwiftUi => "swiftui",
+        .Compose => "compose",
         .BloodUi => "blood",
         .Tokens => "tokens",
     }
@@ -14341,6 +14342,14 @@ test "editor logic: ui_drag, layer range select, paste, dev codegen, DTCG, and a
     a.code_lang = .Css
     refresh_dev_code(mut a)
     assert !a.dev_code_cache.is_empty()
+
+    // Compose is the sixth tab: its message selects it, and the panel shows a composable with a preview.
+    let _ = handle_msg(mut a, mut ts, .SetCodeLang(5u32), web.Event.empty(), mut cmds, mut reqs)
+    assert a.code_lang is .Compose && a.code_lang.label() == "Compose"
+    refresh_dev_code(mut a)
+    assert a.dev_code_cache.contains("@Composable") && a.dev_code_cache.contains("@Preview(")
+    for i in 0u32..8u32 { assert CodeLang.from_index(i).index() == i }
+    a.code_lang = .Css
 
     assert handle_paste(mut a, "Hello Blood", "", mut reqs)
     assert a.d.nodes[a.d.idx_of(a.selection[0u64]) ?? 0u64].kind is .Text

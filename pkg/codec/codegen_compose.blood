@@ -1,0 +1,1186 @@
+/// Code mode code generation for Android: Jetpack Compose. One `@Composable` for the layer and its
+/// visible subtree, and a `@Preview` so Android Studio draws it. Design px become dp, type sizes sp.
+namespace codec
+
+priv const CG_KT_HEX: str = "0123456789ABCDEF"
+
+/// The container a node is emitted into. It decides how `Fill` sizing and x/y are written.
+@derive(Copy, Eq, Show)
+priv enum CgKtParent { Root, Row, Column, Stack }
+
+/// A frame with this many layers under it becomes its own composable.
+priv const CG_KT_PART_MIN: u32 = 12u32
+/// Past this many layers in one function, smaller frames are moved out too. `Row`, `Column` and `Box`
+/// are inline, so one function for a whole screen passes the JVM's 64 KB limit for a method.
+priv const CG_KT_FN_MAX: u32 = 48u32
+
+/// The file being written: the composables moved out of the root, and the names taken.
+priv struct CgKtFile {
+    pub names: Vec<str> = []
+    pub parts: Vec<str> = []
+    pub part_names: Vec<str> = []
+    pub part_bodies: Vec<str> = []
+    /// Layers written into the function now being emitted.
+    pub inline: u32 = 0u32
+    pub bytes: u64 = 0u64
+}
+
+/// The names this file imports: a composable of the same name would hide them.
+priv fn cg_kt_reserved(name: str) -> bool {
+    match name {
+        "Row" | "Column" | "Box" | "FlowRow" | "Text" | "Canvas" | "Color" | "Modifier" | "Alignment" | "Arrangement"
+        | "Brush" | "Path" | "Stroke" | "Offset" | "Rect" | "Preview" | "Composable" | "LocalTextStyle" | "TextUnit" | "FontWeight"
+        | "FontStyle" | "TextAlign" | "TextDecoration" | "TextDirection" | "TextOverflow" | "IntrinsicSize"
+        | "RoundedCornerShape" | "CircleShape" | "GenericShape" | "RectangleShape" | "PathFillType" | "StrokeCap"
+        | "StrokeJoin" | "ExperimentalLayoutApi" => true,
+        _ => false,
+    }
+}
+
+priv fn cg_kt_fn_name(mut st: CgKtFile, layer: str, fallback: str, suffix: str) -> str {
+    let base = cg_pascal_ident(layer, fallback)
+    let cand = if cg_kt_reserved(base) { "$base$suffix" } else { base }
+    let name = cand.clone()
+    let k: u32 = 2u32
+    while st.names.contains(name) {
+        name = "$cand$k"
+        k += 1u32
+    }
+    st.names.push(name.clone())
+    name
+}
+
+/// Visible layers in the subtree, the node included.
+priv fn cg_kt_subtree_count(d: doc.Doc, id: geom.NodeId, depth: u32) -> u32 {
+    if depth > 48u32 { return 1u32 }
+    let .Some(ni) = d.idx_of(id) else { return 0u32 }
+    let n = d.nodes[ni]
+    if n.deleted || !n.visible || n.kind is .Slice || n.kind is .Adjustment { return 0u32 }
+    let c: u32 = 1u32
+    if n.kind.is_frame_like() || n.kind is .Group || n.kind is .Page {
+        for i in 0u64..n.children.len() {
+            c += cg_kt_subtree_count(d, n.children[i], depth + 1u32)
+            if c > 4096u32 { break }
+        }
+    }
+    c
+}
+
+priv fn cg_kt_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte('"')
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == 36u8 { out.push_str("\\$$") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cg_kt_dp(v: f64) -> str { "${cc_fmt_f(v, 2u32)}.dp" }
+
+priv fn cg_kt_sp(v: f64) -> str { "${cc_fmt_f(v, 2u32)}.sp" }
+
+priv fn cg_kt_f(v: f64, dec: u32) -> str { "${cc_fmt_f(v, dec)}f" }
+
+priv fn cg_kt_push_hex(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(CG_KT_HEX.byte(((v >> 4u8) & 15u8).to_u64()))
+    out.push_byte(CG_KT_HEX.byte((v & 15u8).to_u64()))
+}
+
+priv fn cg_kt_color(c: geom.Color, op: f32) -> str {
+    let a = geom.clamp_f64((c.a * op).to_f64(), 0.0, 1.0)
+    let out = std.bytes.Bytes.with_capacity(18u64)
+    out.push_str("Color(0x")
+    cg_kt_push_hex(mut out, std.f64.round(a * 255.0).to_u64().to_u8())
+    cg_kt_push_hex(mut out, c.r8())
+    cg_kt_push_hex(mut out, c.g8())
+    cg_kt_push_hex(mut out, c.b8())
+    out.push_byte(')')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The bound variable's name as a trailing comment, so the literal can be swapped for the app's own token.
+priv fn cg_kt_var_note(d: doc.Doc, var_id: geom.NodeId) -> str {
+    if var_id.is_none() { return "" }
+    for i in 0u64..d.variables.len() {
+        if d.variables[i].id == var_id && !d.variables[i].deleted {
+            let nm = cg_comment_safe(d.variables[i].name.trim())
+            if nm.is_empty() || nm.contains("*/") { return "" }
+            return " /* $nm */"
+        }
+    }
+    ""
+}
+
+/// A paint Compose has no brush for here: it is written as its solid color.
+priv fn cg_kt_paint_is_approx(p: doc.Paint) -> bool {
+    p.kind is .Angular || p.kind is .Diamond || p.kind is .Noise || p.kind is .Shader
+}
+
+priv fn cg_kt_is_gradient(p: doc.Paint) -> bool {
+    (p.kind is .Linear || p.kind is .Radial) && p.stops.len() >= 2u64
+}
+
+priv fn cg_kt_brush(d: doc.Doc, p: doc.Paint, ctx: geom.NodeId) -> str {
+    let vert = std.f64.abs(p.p0.x - p.p1.x) < 0.01
+    let horiz = !vert && std.f64.abs(p.p0.y - p.p1.y) < 0.01
+    let flip = p.kind is .Linear && ((vert && p.p0.y > p.p1.y) || (horiz && p.p0.x > p.p1.x))
+    let sb = std.bytes.Bytes.new()
+    let cnt = p.stops.len()
+    for k in 0u64..cnt {
+        let si = if flip { cnt - 1u64 - k } else { k }
+        let st = p.stops[si]
+        let c = if st.var_id.is_some() { d.resolve_var_color(st.var_id, ctx) ?? st.color } else { st.color }
+        let pos = if flip { 1.0 - st.pos.to_f64() } else { st.pos.to_f64() }
+        if k > 0u64 { sb.push_str(", ") }
+        sb.push_str("${cg_kt_f(pos, 3u32)} to ${cg_kt_color(c, p.opacity)}")
+    }
+    let stops = std.bytes.Bytes.into_str_lossy(move sb)
+    if p.kind is .Radial { return "Brush.radialGradient($stops)" }
+    if vert { "Brush.verticalGradient($stops)" }
+    else if horiz { "Brush.horizontalGradient($stops)" }
+    else { "Brush.linearGradient($stops)" }
+}
+
+/// A fill or stroke paint as a `Color` or a `Brush` expression.
+priv fn cg_kt_paint(d: doc.Doc, p: doc.Paint, ctx: geom.NodeId) -> str {
+    if cg_kt_is_gradient(p) { return cg_kt_brush(d, p, ctx) }
+    "${cg_kt_color(d.resolve_paint_color(p, ctx), p.opacity)}${cg_kt_var_note(d, p.var_id)}"
+}
+
+/// The node's outline as a Compose `Shape`, or "" for a plain rectangle.
+priv fn cg_kt_shape(n: doc.Node) -> str {
+    if n.kind is .Ellipse {
+        if geom.approx_eq(n.w, n.h, 0.1) { return "CircleShape" }
+        return "GenericShape { size, _ -> addOval(Rect(Offset.Zero, size)) }"
+    }
+    let r = n.radii
+    if r.is_zero() { return "" }
+    if r.is_uniform() { return "RoundedCornerShape(${cg_kt_dp(r.tl)})" }
+    "RoundedCornerShape(topStart = ${cg_kt_dp(r.tl)}, topEnd = ${cg_kt_dp(r.tr)}, bottomEnd = ${cg_kt_dp(r.br)}, bottomStart = ${cg_kt_dp(r.bl)})"
+}
+
+/// A hugging stack takes its cross size from the children that have one of their own. Those that fill
+/// then stretch to it. `on_h` is the axis asked about. Bleed's layout does the same (`pkg/layout`).
+priv fn cg_kt_has_sized_child(d: doc.Doc, n: doc.Node, on_h: bool) -> bool {
+    for i in 0u64..n.children.len() {
+        if d.idx_of(n.children[i]) is .Some(ci) {
+            let c = d.nodes[ci]
+            if c.deleted || !c.visible || c.layout.abs_in_flow { continue }
+            if on_h && !(c.layout.sizing_h is .Fill) { return true }
+            if !on_h && !(c.layout.sizing_w is .Fill) { return true }
+        }
+    }
+    false
+}
+
+priv fn cg_kt_has_fill_child(d: doc.Doc, n: doc.Node, on_h: bool) -> bool {
+    for i in 0u64..n.children.len() {
+        if d.idx_of(n.children[i]) is .Some(ci) {
+            let c = d.nodes[ci]
+            if c.deleted || !c.visible || c.layout.abs_in_flow { continue }
+            if on_h && c.layout.sizing_h is .Fill { return true }
+            if !on_h && c.layout.sizing_w is .Fill { return true }
+        }
+    }
+    false
+}
+
+/// A visible child reaches past the node's box, so clipping the box changes the picture.
+priv fn cg_kt_child_overflows(d: doc.Doc, n: doc.Node) -> bool {
+    for i in 0u64..n.children.len() {
+        if d.idx_of(n.children[i]) is .Some(ci) {
+            let c = d.nodes[ci]
+            if c.deleted || !c.visible { continue }
+            if c.x < -0.5 || c.y < -0.5 || c.x + c.w > n.w + 0.5 || c.y + c.h > n.h + 0.5 { return true }
+        }
+    }
+    false
+}
+
+/// The `Modifier` calls of a node, outermost first. `paint` is off for text and vector paths, which
+/// color themselves. `split` is how many of them place the node in its parent (offset, size, weight);
+/// the rest is the node's own look.
+priv fn cg_kt_modifiers(d: doc.Doc, n: doc.Node, par: CgKtParent, paint: bool, mut warns: Vec<str>, mut split: u64) -> Vec<str> {
+    let m: Vec<str> = []
+    let lp = n.layout
+    let is_text = n.kind is .Text
+    if par is .Stack && (std.f64.abs(n.x) > 0.01 || std.f64.abs(n.y) > 0.01) {
+        m.push(".offset(x = ${cg_kt_dp(n.x)}, y = ${cg_kt_dp(n.y)})")
+    }
+    if std.f64.abs(n.rotation) > 0.01 { m.push(".rotate(${cg_kt_f(n.rotation, 2u32)})") }
+    if n.opacity < 0.999 { m.push(".alpha(${cg_kt_f(n.opacity.to_f64(), 3u32)})") }
+
+    // Text sizes itself unless its box is set: a set width wraps it, a fixed or truncating box also
+    // sets its height.
+    let text_w = true
+    let text_h = true
+    if n.text is .Some(t) {
+        text_w = !(t.auto_resize is .WidthAndHeight)
+        text_h = t.auto_resize is .Fixed || t.auto_resize is .Truncate
+    }
+    let fill_w = lp.sizing_w is .Fill
+    let fill_h = lp.sizing_h is .Fill
+    // Inside a stack that hugs, "fill" has nothing to fill: the child keeps the size it has, unless it is
+    // the stack's cross axis and a sibling with a size of its own sets it.
+    let keep_w = false
+    let keep_h = false
+    if !(par is .Root) && (fill_w || fill_h) {
+        if d.idx_of(n.parent) is .Some(pi) {
+            let p = d.nodes[pi]
+            if p.kind.is_frame_like() && !(p.layout.mode is .Free) {
+                let row = !(p.layout.mode is .Vertical)
+                if fill_w && p.layout.sizing_w is .Hug { keep_w = row || !cg_kt_has_sized_child(d, p, false) }
+                if fill_h && p.layout.sizing_h is .Hug { keep_h = !row || !cg_kt_has_sized_child(d, p, true) }
+            }
+        }
+    }
+    let want_w = if is_text { text_w && !fill_w } else { lp.sizing_w is .Fixed }
+    let want_h = if is_text { text_h && !fill_h } else { lp.sizing_h is .Fixed }
+    let fix_w = n.w >= 0.05 && (want_w || (fill_w && keep_w))
+    let fix_h = n.h >= 0.05 && (want_h || (fill_h && keep_h))
+    if fix_w && fix_h {
+        if geom.approx_eq(n.w, n.h, 0.005) { m.push(".size(${cg_kt_dp(n.w)})") }
+        else { m.push(".size(width = ${cg_kt_dp(n.w)}, height = ${cg_kt_dp(n.h)})") }
+    } else if fix_w {
+        m.push(".width(${cg_kt_dp(n.w)})")
+    } else if fix_h {
+        m.push(".height(${cg_kt_dp(n.h)})")
+    }
+    // A text box taller than its lines places them by its vertical alignment.
+    if fix_h && n.text is .Some(tv) {
+        match tv.align_v {
+            .Middle => m.push(".wrapContentHeight(Alignment.CenterVertically)"),
+            .Bottom => m.push(".wrapContentHeight(Alignment.Bottom)"),
+            .Top => {},
+        }
+    }
+    let grow_w = fill_w && !keep_w
+    let grow_h = fill_h && !keep_h
+    if grow_w && grow_h && (par is .Stack || par is .Root) {
+        m.push(".fillMaxSize()")
+    } else {
+        if grow_w { m.push(if par is .Row { ".weight(1f)" } else { ".fillMaxWidth()" }) }
+        if grow_h { m.push(if par is .Column { ".weight(1f)" } else { ".fillMaxHeight()" }) }
+    }
+    if !fix_w && (lp.has_min_w || lp.has_max_w) {
+        if lp.has_min_w && lp.has_max_w { m.push(".widthIn(min = ${cg_kt_dp(lp.min_w)}, max = ${cg_kt_dp(lp.max_w)})") }
+        else if lp.has_min_w { m.push(".widthIn(min = ${cg_kt_dp(lp.min_w)})") }
+        else { m.push(".widthIn(max = ${cg_kt_dp(lp.max_w)})") }
+    }
+    if !fix_h && (lp.has_min_h || lp.has_max_h) {
+        if lp.has_min_h && lp.has_max_h { m.push(".heightIn(min = ${cg_kt_dp(lp.min_h)}, max = ${cg_kt_dp(lp.max_h)})") }
+        else if lp.has_min_h { m.push(".heightIn(min = ${cg_kt_dp(lp.min_h)})") }
+        else { m.push(".heightIn(max = ${cg_kt_dp(lp.max_h)})") }
+    }
+
+    split = m.len()
+    if paint {
+        let shape = cg_kt_shape(n)
+        let shape_or_rect = if shape.is_empty() { "RectangleShape" } else { shape.clone() }
+        for i in 0u64..n.effects.len() {
+            let e = n.effects[i]
+            if e.visible && (e.kind is .DropShadow || e.kind is .OuterGlow) {
+                let c = cg_kt_color(e.color, 1.0)
+                m.push(".shadow(elevation = ${cg_kt_dp(e.radius * 0.5)}, shape = $shape_or_rect, ambientColor = $c, spotColor = $c)")
+                break
+            }
+        }
+        // Every frame clips by default. Say so only where it shows: rounded corners over children, or a
+        // child past the box. A scrolling frame clips on its own.
+        let clips = n.clip_content && n.kind.is_frame_like() && cc_has_visible_child(d, n)
+        let clip = clips && (!shape.is_empty() || (n.scroll is .None && cg_kt_child_overflows(d, n)))
+        if clip {
+            if shape.is_empty() { m.push(".clipToBounds()") } else { m.push(".clip($shape)") }
+        }
+        let has_img = false
+        let filled = false
+        for i in 0u64..n.fills.len() {
+            if !n.fills[i].visible { continue }
+            if n.fills[i].kind is .Image { has_img = true; continue }
+            if filled { continue }
+            if cg_kt_paint_is_approx(n.fills[i]) {
+                warns.push("Layer ${cg_layer_label(n)}: a shader, noise, angular or diamond fill is written as its solid color in Compose.")
+            }
+            let pe = cg_kt_paint(d, n.fills[i], n.id)
+            if shape.is_empty() || clip { m.push(".background($pe)") } else { m.push(".background($pe, $shape)") }
+            filled = true
+        }
+        if has_img {
+            warns.push("Layer ${cg_layer_label(n)}: image fill is omitted in Compose.")
+        }
+        for i in 0u64..n.strokes.len() {
+            let st = n.strokes[i]
+            if st.paint.visible && st.weight > 0.0 {
+                let pe = cg_kt_paint(d, st.paint, n.id)
+                if shape.is_empty() { m.push(".border(${cg_kt_dp(st.weight)}, $pe)") }
+                else { m.push(".border(${cg_kt_dp(st.weight)}, $pe, $shape)") }
+                break
+            }
+        }
+    }
+    for i in 0u64..n.effects.len() {
+        let e = n.effects[i]
+        if e.visible && e.kind is .LayerBlur && e.radius > 0.0 {
+            m.push(".blur(${cg_kt_dp(e.radius * 0.5)})")
+            break
+        }
+    }
+    if n.kind.is_frame_like() {
+        match n.scroll {
+            .Vertical => m.push(".verticalScroll(rememberScrollState())"),
+            .Horizontal => m.push(".horizontalScroll(rememberScrollState())"),
+            .Both => {
+                m.push(".verticalScroll(rememberScrollState())")
+                m.push(".horizontalScroll(rememberScrollState())")
+            },
+            .None => {},
+        }
+        if !(lp.mode is .Free) {
+            let pd = lp.pad
+            if pd.top > 0.0 || pd.right > 0.0 || pd.bottom > 0.0 || pd.left > 0.0 {
+                if pd.is_uniform() {
+                    m.push(".padding(${cg_kt_dp(pd.top)})")
+                } else if geom.approx_eq(pd.top, pd.bottom, 0.005) && geom.approx_eq(pd.left, pd.right, 0.005) {
+                    if pd.left <= 0.0 { m.push(".padding(vertical = ${cg_kt_dp(pd.top)})") }
+                    else if pd.top <= 0.0 { m.push(".padding(horizontal = ${cg_kt_dp(pd.left)})") }
+                    else { m.push(".padding(horizontal = ${cg_kt_dp(pd.left)}, vertical = ${cg_kt_dp(pd.top)})") }
+                } else {
+                    let sides: Vec<str> = []
+                    if pd.left > 0.0 { sides.push("start = ${cg_kt_dp(pd.left)}") }
+                    if pd.top > 0.0 { sides.push("top = ${cg_kt_dp(pd.top)}") }
+                    if pd.right > 0.0 { sides.push("end = ${cg_kt_dp(pd.right)}") }
+                    if pd.bottom > 0.0 { sides.push("bottom = ${cg_kt_dp(pd.bottom)}") }
+                    m.push(".padding(${std.text.join(sides, ", ")})")
+                }
+            }
+            // A child that fills the cross axis of a hugging stack would take all the room there is: the
+            // stack is as tall, or as wide, as its other children need.
+            if (lp.mode is .Horizontal || lp.mode is .Wrap) && lp.sizing_h is .Hug && cg_kt_has_fill_child(d, n, true) && cg_kt_has_sized_child(d, n, true) {
+                m.push(".height(IntrinsicSize.Min)")
+            }
+            if lp.mode is .Vertical && lp.sizing_w is .Hug && cg_kt_has_fill_child(d, n, false) && cg_kt_has_sized_child(d, n, false) {
+                m.push(".width(IntrinsicSize.Max)")
+            }
+        }
+    }
+    m
+}
+
+/// The argument list of a call: "" for none, one line when it is a single short argument, else one
+/// argument per line. `lead` comes before the modifier, `tail` after it. `base` is `Modifier`, or the
+/// root's own `modifier` parameter.
+priv fn cg_kt_args(lead: Vec<str>, mods: Vec<str>, base: str, tail: Vec<str>, depth: u32) -> str {
+    let has_mod = !mods.is_empty() || base != "Modifier"
+    let total = lead.len() + tail.len() + (if has_mod { 1u64 } else { 0u64 })
+    if total == 0u64 { return "" }
+    if total == 1u64 {
+        if !lead.is_empty() && lead[0u64].len() <= 80u64 { return "(${lead[0u64]})" }
+        if !tail.is_empty() && tail[0u64].len() <= 80u64 { return "(${tail[0u64]})" }
+        if has_mod && mods.is_empty() { return "(modifier = $base)" }
+        if has_mod && mods.len() == 1u64 && mods[0u64].len() <= 72u64 { return "(modifier = $base${mods[0u64]})" }
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("(\n")
+    for i in 0u64..lead.len() {
+        cc_push_indent(mut out, depth + 1u32, 4u32)
+        out.push_str(lead[i])
+        out.push_str(",\n")
+    }
+    if has_mod {
+        cc_push_indent(mut out, depth + 1u32, 4u32)
+        if mods.is_empty() {
+            out.push_str("modifier = $base,\n")
+        } else if mods.len() == 1u64 && mods[0u64].len() <= 72u64 {
+            out.push_str("modifier = $base${mods[0u64]},\n")
+        } else {
+            out.push_str("modifier = $base\n")
+            for i in 0u64..mods.len() {
+                cc_push_indent(mut out, depth + 2u32, 4u32)
+                out.push_str(mods[i])
+                out.push_str(if i + 1u64 == mods.len() { ",\n" } else { "\n" })
+            }
+        }
+    }
+    for i in 0u64..tail.len() {
+        cc_push_indent(mut out, depth + 1u32, 4u32)
+        out.push_str(tail[i])
+        out.push_str(",\n")
+    }
+    cc_push_indent(mut out, depth, 4u32)
+    out.push_byte(')')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// How a stack spreads its children on its main axis, or "" for the default (start, no gap).
+priv fn cg_kt_arrangement(lp: doc.LayoutProps, row: bool) -> str {
+    if lp.gap_auto { return "Arrangement.SpaceBetween" }
+    let gap = cg_kt_dp(lp.gap)
+    let has_gap = std.f64.abs(lp.gap) > 0.005
+    match lp.align_main {
+        .Start => if has_gap { "Arrangement.spacedBy($gap)" } else { "" },
+        .Center => {
+            let al = if row { "Alignment.CenterHorizontally" } else { "Alignment.CenterVertically" }
+            if has_gap { "Arrangement.spacedBy($gap, $al)" } else { "Arrangement.Center" }
+        },
+        .End => {
+            let al = if row { "Alignment.End" } else { "Alignment.Bottom" }
+            if has_gap { "Arrangement.spacedBy($gap, $al)" } else if row { "Arrangement.End" } else { "Arrangement.Bottom" }
+        },
+        .SpaceBetween => "Arrangement.SpaceBetween",
+        .SpaceAround => "Arrangement.SpaceAround",
+        .SpaceEvenly => "Arrangement.SpaceEvenly",
+    }
+}
+
+priv fn cg_emit_kt_text(d: doc.Doc, n: doc.Node, depth: u32, par: CgKtParent, base: str, mut warns: Vec<str>, mut fonts: Vec<str>, mut out: std.bytes.Bytes) {
+    let td = if n.text is .Some(t) { t.clone() } else { doc.TextData {} }
+    let ts = td.style
+    let content = cg_kt_str(td.content)
+    let lead: Vec<str> = []
+    match ts.text_case {
+        .Upper => lead.push("text = $content.uppercase()"),
+        .Lower => lead.push("text = $content.lowercase()"),
+        _ => lead.push("text = $content"),
+    }
+    let tail: Vec<str> = []
+    for i in 0u64..n.fills.len() {
+        if n.fills[i].visible && !(n.fills[i].kind is .Image) {
+            let p = n.fills[i]
+            tail.push("color = ${cg_kt_color(d.resolve_paint_color(p, n.id), p.opacity)}${cg_kt_var_note(d, p.var_id)}")
+            break
+        }
+    }
+    tail.push("fontSize = ${cg_kt_sp(ts.font_size)}")
+    if ts.italic { tail.push("fontStyle = FontStyle.Italic") }
+    let wt = match ts.font_weight {
+        400u16 => "",
+        100u16 => "FontWeight.Thin", 200u16 => "FontWeight.ExtraLight", 300u16 => "FontWeight.Light",
+        500u16 => "FontWeight.Medium", 600u16 => "FontWeight.SemiBold", 700u16 => "FontWeight.Bold",
+        800u16 => "FontWeight.ExtraBold", 900u16 => "FontWeight.Black",
+        _ => "FontWeight(${ts.font_weight})",
+    }
+    if !wt.is_empty() { tail.push("fontWeight = $wt") }
+    // Always written: material3's default text style tracks its letters out by half an sp.
+    if ts.letter_spacing_pct { tail.push("letterSpacing = ${cc_fmt_f(ts.letter_spacing / 100.0, 4u32)}.em") }
+    else { tail.push("letterSpacing = ${cg_kt_sp(ts.letter_spacing)}") }
+    match ts.decor {
+        .Underline => tail.push("textDecoration = TextDecoration.Underline"),
+        .Strikethrough => tail.push("textDecoration = TextDecoration.LineThrough"),
+        .Both => tail.push("textDecoration = TextDecoration.combine(listOf(TextDecoration.Underline, TextDecoration.LineThrough))"),
+        .None => {},
+    }
+    match td.align_h {
+        .Center => tail.push("textAlign = TextAlign.Center"),
+        .Right => tail.push("textAlign = TextAlign.End"),
+        .Justify => tail.push("textAlign = TextAlign.Justify"),
+        .Left => {},
+    }
+    if !ts.line_height_auto && ts.line_height > 0.0 {
+        if ts.line_height_pct { tail.push("lineHeight = ${cc_fmt_f(ts.line_height / 100.0, 4u32)}.em") }
+        else { tail.push("lineHeight = ${cg_kt_sp(ts.line_height)}") }
+    }
+    // A truncating box with no line count ends at the last line its height has room for.
+    if td.auto_resize is .Truncate || td.max_lines > 0u32 {
+        tail.push("overflow = TextOverflow.Ellipsis")
+        if td.max_lines > 0u32 { tail.push("maxLines = ${td.max_lines}") }
+    }
+    // The theme's text style stays, for its line-height rules. What the design sets otherwise replaces
+    // it: material3's default would give a text with no line height of its own lines of 24 sp.
+    let copy: Vec<str> = []
+    if ts.line_height_auto || ts.line_height <= 0.0 { copy.push("lineHeight = TextUnit.Unspecified") }
+    match td.dir {
+        .Rtl => copy.push("textDirection = TextDirection.Rtl"),
+        .Ltr => copy.push("textDirection = TextDirection.Ltr"),
+        .Auto => {},
+    }
+    if !copy.is_empty() { tail.push("style = LocalTextStyle.current.copy(${std.text.join(copy, ", ")})") }
+    let fam = ts.font_family.trim()
+    if !fam.is_empty() && std.text.ascii_lower_str(fam) != "roboto" && !fonts.contains(fam) {
+        fonts.push(fam.clone())
+    }
+    let split: u64 = 0u64
+    let mods = cg_kt_modifiers(d, n, par, false, mut warns, mut split)
+    cc_push_indent(mut out, depth, 4u32)
+    out.push_str("Text${cg_kt_args(lead, mods, base, tail, depth)}\n")
+}
+
+/// The path as a cubic-only `Path` in dp, so one `scale(density)` maps it to pixels.
+priv fn cg_emit_kt_path(vd: doc.VectorData, depth: u32, mut out: std.bytes.Bytes) {
+    cc_push_indent(mut out, depth, 4u32)
+    out.push_str("val path = Path().apply {\n")
+    if vd.fill_rule is .EvenOdd {
+        cc_push_indent(mut out, depth + 1u32, 4u32)
+        out.push_str("fillType = PathFillType.EvenOdd\n")
+    }
+    let pi: u64 = 0u64
+    let npts = vd.pts.len()
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    for vi in 0u64..vd.verbs.len() {
+        let vb = vd.verbs[vi]
+        if vb == doc.VERB_MOVE && pi < npts {
+            let p = vd.pts[pi]; pi += 1u64
+            cc_push_indent(mut out, depth + 1u32, 4u32)
+            out.push_str("moveTo(${cg_kt_f(p.x, 2u32)}, ${cg_kt_f(p.y, 2u32)})\n")
+            cx = p.x; cy = p.y
+        } else if vb == doc.VERB_LINE && pi < npts {
+            let p = vd.pts[pi]; pi += 1u64
+            cc_push_indent(mut out, depth + 1u32, 4u32)
+            out.push_str("lineTo(${cg_kt_f(p.x, 2u32)}, ${cg_kt_f(p.y, 2u32)})\n")
+            cx = p.x; cy = p.y
+        } else if vb == doc.VERB_QUAD && pi + 1u64 < npts {
+            // The quadratic call changed name between Compose versions; its cubic is the same curve.
+            let c = vd.pts[pi]; let p = vd.pts[pi + 1u64]; pi += 2u64
+            let k = 2.0 / 3.0
+            cc_push_indent(mut out, depth + 1u32, 4u32)
+            out.push_str("cubicTo(${cg_kt_f(cx + (c.x - cx) * k, 2u32)}, ${cg_kt_f(cy + (c.y - cy) * k, 2u32)}, ${cg_kt_f(p.x + (c.x - p.x) * k, 2u32)}, ${cg_kt_f(p.y + (c.y - p.y) * k, 2u32)}, ${cg_kt_f(p.x, 2u32)}, ${cg_kt_f(p.y, 2u32)})\n")
+            cx = p.x; cy = p.y
+        } else if vb == doc.VERB_CUBIC && pi + 2u64 < npts {
+            let c1 = vd.pts[pi]; let c2 = vd.pts[pi + 1u64]; let p = vd.pts[pi + 2u64]; pi += 3u64
+            cc_push_indent(mut out, depth + 1u32, 4u32)
+            out.push_str("cubicTo(${cg_kt_f(c1.x, 2u32)}, ${cg_kt_f(c1.y, 2u32)}, ${cg_kt_f(c2.x, 2u32)}, ${cg_kt_f(c2.y, 2u32)}, ${cg_kt_f(p.x, 2u32)}, ${cg_kt_f(p.y, 2u32)})\n")
+            cx = p.x; cy = p.y
+        } else if vb == doc.VERB_CLOSE {
+            cc_push_indent(mut out, depth + 1u32, 4u32)
+            out.push_str("close()\n")
+        }
+    }
+    cc_push_indent(mut out, depth, 4u32)
+    out.push_str("}\n")
+}
+
+priv fn cg_kt_stroke_style(st: doc.Stroke) -> str {
+    let cap = match st.cap_start { .Round => "StrokeCap.Round", .Square => "StrokeCap.Square", _ => "" }
+    let join = match st.join { .Round => "StrokeJoin.Round", .Bevel => "StrokeJoin.Bevel", _ => "" }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("Stroke(width = ${cg_kt_f(st.weight, 2u32)}")
+    if !cap.is_empty() { out.push_str(", cap = $cap") }
+    if !join.is_empty() { out.push_str(", join = $join") }
+    out.push_byte(')')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Emits a vector as a `Canvas`. False when the node has no path, so the caller draws its box.
+priv fn cg_emit_kt_vector(d: doc.Doc, n: doc.Node, depth: u32, par: CgKtParent, base: str, mut warns: Vec<str>, mut out: std.bytes.Bytes) -> bool {
+    let vd = cc_node_local_path(d, n, 0u32)
+    if vd.verbs.is_empty() {
+        let msg = "Layer ${cg_layer_label(n)}: vector has no path geometry; emitted as an empty Box."
+        cc_push_indent(mut out, depth, 4u32)
+        out.push_str("// Note: $msg\n")
+        warns.push(msg)
+        return false
+    }
+    let fill_expr = ""
+    let has_img_fill = false
+    for i in 0u64..n.fills.len() {
+        if !n.fills[i].visible { continue }
+        if n.fills[i].kind is .Image { has_img_fill = true; continue }
+        if fill_expr.is_empty() {
+            if cg_kt_paint_is_approx(n.fills[i]) {
+                warns.push("Layer ${cg_layer_label(n)}: a shader, noise, angular or diamond fill is written as its solid color in Compose.")
+            }
+            fill_expr = cg_kt_paint(d, n.fills[i], n.id)
+        }
+    }
+    if has_img_fill {
+        let msg = "Layer ${cg_layer_label(n)}: image fill on vector is omitted in Compose."
+        cc_push_indent(mut out, depth, 4u32)
+        out.push_str("// Note: $msg\n")
+        warns.push(msg)
+    }
+    let stroke_idx: Option<u64> = .None
+    for i in 0u64..n.strokes.len() {
+        if n.strokes[i].paint.visible && n.strokes[i].weight > 0.0 { stroke_idx = .Some(i); break }
+    }
+    let split: u64 = 0u64
+    let mods = cg_kt_modifiers(d, n, par, false, mut warns, mut split)
+    let none: Vec<str> = []
+    let lead: Vec<str> = []
+    // `Canvas` has no default modifier.
+    if mods.is_empty() && base == "Modifier" { lead.push("modifier = Modifier") }
+    cc_push_indent(mut out, depth, 4u32)
+    out.push_str("Canvas${cg_kt_args(lead, mods, base, none, depth)} {\n")
+    cg_emit_kt_path(vd, depth + 1u32, mut out)
+    cc_push_indent(mut out, depth + 1u32, 4u32)
+    out.push_str("scale(density, pivot = Offset.Zero) {\n")
+    if !fill_expr.is_empty() {
+        cc_push_indent(mut out, depth + 2u32, 4u32)
+        out.push_str("drawPath(path, $fill_expr)\n")
+    }
+    if stroke_idx is .Some(si) {
+        let st = n.strokes[si]
+        cc_push_indent(mut out, depth + 2u32, 4u32)
+        out.push_str("drawPath(path, ${cg_kt_paint(d, st.paint, n.id)}, style = ${cg_kt_stroke_style(st)})\n")
+    } else if fill_expr.is_empty() {
+        cc_push_indent(mut out, depth + 2u32, 4u32)
+        out.push_str("drawPath(path, Color.Transparent)\n")
+    }
+    cc_push_indent(mut out, depth + 1u32, 4u32)
+    out.push_str("}\n")
+    cc_push_indent(mut out, depth, 4u32)
+    out.push_str("}\n")
+    true
+}
+
+/// A frame, group or page with something inside: its stack, then its children.
+priv fn cg_emit_kt_container(
+    d: doc.Doc,
+    n: doc.Node,
+    depth: u32,
+    mods: Vec<str>,
+    base: str,
+    mut budget: CcBudget,
+    mut warns: Vec<str>,
+    mut fonts: Vec<str>,
+    mut st: CgKtFile,
+    mut out: std.bytes.Bytes,
+) {
+    let lp = n.layout
+    let mode = if n.kind.is_frame_like() { lp.mode } else { doc.LayoutMode.Free }
+    let none: Vec<str> = []
+    let tail: Vec<str> = []
+    let name = "Box"
+    let kid_par = CgKtParent.Stack
+    let grid_cols: u64 = 0u64
+    match mode {
+        .Horizontal | .Wrap => {
+            name = if mode is .Wrap { "FlowRow" } else { "Row" }
+            kid_par = .Row
+            let arr = cg_kt_arrangement(lp, true)
+            if !arr.is_empty() { tail.push("horizontalArrangement = $arr") }
+            if mode is .Wrap {
+                if lp.cross_gap > 0.005 { tail.push("verticalArrangement = Arrangement.spacedBy(${cg_kt_dp(lp.cross_gap)})") }
+            } else {
+                match lp.align_cross {
+                    .Center => tail.push("verticalAlignment = Alignment.CenterVertically"),
+                    .End => tail.push("verticalAlignment = Alignment.Bottom"),
+                    _ => {},
+                }
+            }
+        },
+        .Vertical => {
+            name = "Column"
+            kid_par = .Column
+            let arr = cg_kt_arrangement(lp, false)
+            if !arr.is_empty() { tail.push("verticalArrangement = $arr") }
+            match lp.align_cross {
+                .Center => tail.push("horizontalAlignment = Alignment.CenterHorizontally"),
+                .End => tail.push("horizontalAlignment = Alignment.End"),
+                _ => {},
+            }
+        },
+        .Grid => {
+            name = "Column"
+            kid_par = .Row
+            grid_cols = if lp.grid_cols.is_empty() { 2u64 } else { lp.grid_cols.len() }
+            if lp.cross_gap > 0.005 { tail.push("verticalArrangement = Arrangement.spacedBy(${cg_kt_dp(lp.cross_gap)})") }
+            let msg = "Layer ${cg_layer_label(n)}: grid is emitted as rows of $grid_cols in Compose; track sizes are not mapped."
+            cc_push_indent(mut out, depth, 4u32)
+            out.push_str("// Note: $msg\n")
+            warns.push(msg)
+        },
+        .Free => {},
+    }
+    cc_push_indent(mut out, depth, 4u32)
+    out.push_str("$name${cg_kt_args(none, mods, base, tail, depth)} {\n")
+    if cc_budget_at_limit(budget, out.len() + st.bytes) {
+        if cc_has_visible_child(d, n) { budget.truncated = true }
+    } else {
+        let kids = cc_sorted_children(d, n.id)
+        let kd = if grid_cols > 0u64 { depth + 2u32 } else { depth + 1u32 }
+        let row_open = false
+        let in_row: u64 = 0u64
+        for i in 0u64..kids.len() {
+            if mode is .Horizontal || mode is .Wrap || mode is .Vertical || mode is .Grid {
+                if d.idx_of(kids[i]) is .Some(aci) && d.nodes[aci].layout.abs_in_flow && !d.nodes[aci].deleted && d.nodes[aci].visible {
+                    let msg = "Layer ${cg_layer_label(d.nodes[aci])}: absolute position inside auto-layout is emitted in flow in Compose (x=${cc_fmt_f(d.nodes[aci].x, 1u32)}, y=${cc_fmt_f(d.nodes[aci].y, 1u32)})."
+                    cc_push_indent(mut out, kd, 4u32)
+                    out.push_str("// Note: $msg\n")
+                    warns.push(msg)
+                }
+            }
+            if grid_cols > 0u64 && !row_open {
+                cc_push_indent(mut out, depth + 1u32, 4u32)
+                if std.f64.abs(lp.gap) > 0.005 { out.push_str("Row(horizontalArrangement = Arrangement.spacedBy(${cg_kt_dp(lp.gap)})) {\n") }
+                else { out.push_str("Row {\n") }
+                row_open = true
+                in_row = 0u64
+            }
+            let before = budget.emitted
+            cg_emit_kt_node(d, kids[i], kd, kid_par, "Modifier", mut budget, mut warns, mut fonts, mut st, mut out)
+            if budget.emitted > before { in_row += 1u64 }
+            if row_open && (in_row >= grid_cols || budget.truncated) {
+                cc_push_indent(mut out, depth + 1u32, 4u32)
+                out.push_str("}\n")
+                row_open = false
+            }
+            if budget.truncated { break }
+        }
+        if row_open {
+            cc_push_indent(mut out, depth + 1u32, 4u32)
+            out.push_str("}\n")
+        }
+    }
+    cc_push_indent(mut out, depth, 4u32)
+    out.push_str("}\n")
+}
+
+priv fn cg_emit_kt_node(
+    d: doc.Doc,
+    id: geom.NodeId,
+    depth: u32,
+    par: CgKtParent,
+    base: str,
+    mut budget: CcBudget,
+    mut warns: Vec<str>,
+    mut fonts: Vec<str>,
+    mut st: CgKtFile,
+    mut out: std.bytes.Bytes,
+) {
+    if depth > 48u32 || budget.truncated { return }
+    let .Some(ni) = d.idx_of(id) else { return }
+    let n = d.nodes[ni]
+    if n.deleted || !n.visible || n.kind is .Slice || n.kind is .Adjustment { return }
+    if !cc_budget_try_take(mut budget, out.len() + st.bytes) { return }
+    st.inline += 1u32
+
+    if n.kind is .Text {
+        cg_emit_kt_text(d, n, depth, par, base, mut warns, mut fonts, mut out)
+        return
+    }
+
+    let split: u64 = 0u64
+    if n.kind.is_frame_like() || n.kind is .Group || n.kind is .Page {
+        let mods: Vec<str> = if n.kind is .Page { [] } else { cg_kt_modifiers(d, n, par, true, mut warns, mut split) }
+        let none: Vec<str> = []
+        if !cc_has_visible_child(d, n) {
+            // Nothing to lay out: the box alone keeps the size and the paint.
+            let args = cg_kt_args(none, mods, base, none, depth)
+            cc_push_indent(mut out, depth, 4u32)
+            out.push_str(if args.is_empty() { "Box(Modifier)\n" } else { "Box$args\n" })
+            return
+        }
+        let size = cg_kt_subtree_count(d, id, 0u32)
+        let part = !(par is .Root) && (size >= CG_KT_PART_MIN || (size >= 3u32 && st.inline + size > CG_KT_FN_MAX))
+        if !part {
+            cg_emit_kt_container(d, n, depth, mods, base, mut budget, mut warns, mut fonts, mut st, mut out)
+            return
+        }
+        // Its own composable. The caller places it; its look stays with it. Two frames that read the
+        // same share one function.
+        let outer = mods.slice(0u64, split)
+        let inner = mods.slice(split, mods.len())
+        let slot = st.parts.len()
+        st.parts.push("")
+        let body_b = std.bytes.Bytes.with_capacity(1024u64)
+        let kept = st.inline
+        st.inline = 1u32
+        cg_emit_kt_container(d, n, 1u32, inner, "modifier", mut budget, mut warns, mut fonts, mut st, mut body_b)
+        st.inline = kept
+        let body = std.bytes.Bytes.into_str_lossy(move body_b)
+        let fname = ""
+        for i in 0u64..st.part_bodies.len() {
+            if st.part_bodies[i] == body { fname = st.part_names[i].clone(); break }
+        }
+        if fname.is_empty() {
+            fname = cg_kt_fn_name(mut st, n.name, "Layer", "Layer")
+            st.bytes += body.len()
+            st.parts[slot] = "@Composable\nprivate fun $fname(modifier: Modifier = Modifier) {\n$body}\n"
+            st.part_names.push(fname.clone())
+            st.part_bodies.push(move body)
+        }
+        let args = cg_kt_args(none, outer, base, none, depth)
+        cc_push_indent(mut out, depth, 4u32)
+        out.push_str(if args.is_empty() { "$fname()\n" } else { "$fname$args\n" })
+        return
+    }
+
+    if cc_node_is_vector_like(n) {
+        if cg_emit_kt_vector(d, n, depth, par, base, mut warns, mut out) { return }
+    }
+    let mods = cg_kt_modifiers(d, n, par, true, mut warns, mut split)
+    let none: Vec<str> = []
+    let args = cg_kt_args(none, mods, base, none, depth)
+    cc_push_indent(mut out, depth, 4u32)
+    out.push_str(if args.is_empty() { "Box(Modifier)\n" } else { "Box$args\n" })
+}
+
+priv fn cg_kt_import(used: bool, path: str, mut out: std.bytes.Bytes) {
+    if used {
+        out.push_str("import ")
+        out.push_str(path)
+        out.push_byte('\n')
+    }
+}
+
+/// Only what the body uses, in the order ktlint keeps.
+priv fn cg_kt_imports(b: str, mut out: std.bytes.Bytes) {
+    let flow = b.contains("FlowRow(") || b.contains("FlowRow {")
+    cg_kt_import(b.contains("Canvas("), "androidx.compose.foundation.Canvas", mut out)
+    cg_kt_import(b.contains(".background("), "androidx.compose.foundation.background", mut out)
+    cg_kt_import(b.contains(".border("), "androidx.compose.foundation.border", mut out)
+    cg_kt_import(b.contains(".horizontalScroll("), "androidx.compose.foundation.horizontalScroll", mut out)
+    cg_kt_import(b.contains("Arrangement."), "androidx.compose.foundation.layout.Arrangement", mut out)
+    cg_kt_import(b.contains("Box("), "androidx.compose.foundation.layout.Box", mut out)
+    cg_kt_import(b.contains("Column(") || b.contains("Column {"), "androidx.compose.foundation.layout.Column", mut out)
+    cg_kt_import(flow, "androidx.compose.foundation.layout.ExperimentalLayoutApi", mut out)
+    cg_kt_import(flow, "androidx.compose.foundation.layout.FlowRow", mut out)
+    cg_kt_import(b.contains("IntrinsicSize."), "androidx.compose.foundation.layout.IntrinsicSize", mut out)
+    cg_kt_import(b.contains(" Row(") || b.contains(" Row {"), "androidx.compose.foundation.layout.Row", mut out)
+    cg_kt_import(b.contains(".fillMaxHeight("), "androidx.compose.foundation.layout.fillMaxHeight", mut out)
+    cg_kt_import(b.contains(".fillMaxSize("), "androidx.compose.foundation.layout.fillMaxSize", mut out)
+    cg_kt_import(b.contains(".fillMaxWidth("), "androidx.compose.foundation.layout.fillMaxWidth", mut out)
+    cg_kt_import(b.contains(".height("), "androidx.compose.foundation.layout.height", mut out)
+    cg_kt_import(b.contains(".heightIn("), "androidx.compose.foundation.layout.heightIn", mut out)
+    cg_kt_import(b.contains(".offset("), "androidx.compose.foundation.layout.offset", mut out)
+    cg_kt_import(b.contains(".padding("), "androidx.compose.foundation.layout.padding", mut out)
+    cg_kt_import(b.contains(".size("), "androidx.compose.foundation.layout.size", mut out)
+    cg_kt_import(b.contains(".width("), "androidx.compose.foundation.layout.width", mut out)
+    cg_kt_import(b.contains(".widthIn("), "androidx.compose.foundation.layout.widthIn", mut out)
+    cg_kt_import(b.contains(".wrapContentHeight("), "androidx.compose.foundation.layout.wrapContentHeight", mut out)
+    cg_kt_import(b.contains("rememberScrollState("), "androidx.compose.foundation.rememberScrollState", mut out)
+    cg_kt_import(b.contains("CircleShape"), "androidx.compose.foundation.shape.CircleShape", mut out)
+    cg_kt_import(b.contains("GenericShape"), "androidx.compose.foundation.shape.GenericShape", mut out)
+    cg_kt_import(b.contains("RoundedCornerShape("), "androidx.compose.foundation.shape.RoundedCornerShape", mut out)
+    cg_kt_import(b.contains(".verticalScroll("), "androidx.compose.foundation.verticalScroll", mut out)
+    cg_kt_import(b.contains("LocalTextStyle."), "androidx.compose.material3.LocalTextStyle", mut out)
+    cg_kt_import(b.contains("Text("), "androidx.compose.material3.Text", mut out)
+    cg_kt_import(true, "androidx.compose.runtime.Composable", mut out)
+    cg_kt_import(b.contains("Alignment."), "androidx.compose.ui.Alignment", mut out)
+    cg_kt_import(true, "androidx.compose.ui.Modifier", mut out)
+    cg_kt_import(b.contains(".alpha("), "androidx.compose.ui.draw.alpha", mut out)
+    cg_kt_import(b.contains(".blur("), "androidx.compose.ui.draw.blur", mut out)
+    cg_kt_import(b.contains(".clip("), "androidx.compose.ui.draw.clip", mut out)
+    cg_kt_import(b.contains(".clipToBounds("), "androidx.compose.ui.draw.clipToBounds", mut out)
+    cg_kt_import(b.contains(".rotate("), "androidx.compose.ui.draw.rotate", mut out)
+    cg_kt_import(b.contains(".shadow("), "androidx.compose.ui.draw.shadow", mut out)
+    cg_kt_import(b.contains("Offset."), "androidx.compose.ui.geometry.Offset", mut out)
+    cg_kt_import(b.contains("Rect(Offset"), "androidx.compose.ui.geometry.Rect", mut out)
+    cg_kt_import(b.contains("Brush."), "androidx.compose.ui.graphics.Brush", mut out)
+    cg_kt_import(b.contains("Color(") || b.contains("Color."), "androidx.compose.ui.graphics.Color", mut out)
+    cg_kt_import(b.contains("Path()"), "androidx.compose.ui.graphics.Path", mut out)
+    cg_kt_import(b.contains("PathFillType."), "androidx.compose.ui.graphics.PathFillType", mut out)
+    cg_kt_import(b.contains("RectangleShape"), "androidx.compose.ui.graphics.RectangleShape", mut out)
+    cg_kt_import(b.contains("StrokeCap."), "androidx.compose.ui.graphics.StrokeCap", mut out)
+    cg_kt_import(b.contains("StrokeJoin."), "androidx.compose.ui.graphics.StrokeJoin", mut out)
+    cg_kt_import(b.contains("Stroke("), "androidx.compose.ui.graphics.drawscope.Stroke", mut out)
+    cg_kt_import(b.contains("scale(density"), "androidx.compose.ui.graphics.drawscope.scale", mut out)
+    cg_kt_import(b.contains("FontStyle."), "androidx.compose.ui.text.font.FontStyle", mut out)
+    cg_kt_import(b.contains("FontWeight"), "androidx.compose.ui.text.font.FontWeight", mut out)
+    cg_kt_import(b.contains("TextAlign."), "androidx.compose.ui.text.style.TextAlign", mut out)
+    cg_kt_import(b.contains("TextDecoration."), "androidx.compose.ui.text.style.TextDecoration", mut out)
+    cg_kt_import(b.contains("TextDirection."), "androidx.compose.ui.text.style.TextDirection", mut out)
+    cg_kt_import(b.contains("TextOverflow."), "androidx.compose.ui.text.style.TextOverflow", mut out)
+    cg_kt_import(true, "androidx.compose.ui.tooling.preview.Preview", mut out)
+    cg_kt_import(b.contains("TextUnit."), "androidx.compose.ui.unit.TextUnit", mut out)
+    cg_kt_import(b.contains(".dp"), "androidx.compose.ui.unit.dp", mut out)
+    cg_kt_import(b.contains(".em"), "androidx.compose.ui.unit.em", mut out)
+    cg_kt_import(b.contains(".sp"), "androidx.compose.ui.unit.sp", mut out)
+}
+
+priv fn cg_gen_compose_limited(d: doc.Doc, id: geom.NodeId, max_nodes: u32, mut warns: Vec<str>) -> str {
+    let .Some(ni) = d.idx_of(id) else { return "" }
+    let n = d.nodes[ni]
+    if n.deleted { return "" }
+    let st = CgKtFile {}
+    let name = cg_kt_fn_name(mut st, n.name, "DesignView", "View")
+    st.names.push("${name}Preview")
+    let budget = cc_budget_new(max_nodes)
+    let fonts: Vec<str> = []
+    let body_b = std.bytes.Bytes.with_capacity(1024u64)
+    cg_emit_kt_node(d, id, 1u32, .Root, "modifier", mut budget, mut warns, mut fonts, mut st, mut body_b)
+    let body = std.bytes.Bytes.into_str_lossy(move body_b)
+
+    let code = std.bytes.Bytes.with_capacity(body.len() + st.bytes + 512u64)
+    code.push_str("@Composable\nfun $name(modifier: Modifier = Modifier) {\n")
+    code.push_str(body)
+    code.push_str("}\n")
+    for i in 0u64..st.parts.len() {
+        if st.parts[i].is_empty() { continue }
+        code.push_byte('\n')
+        code.push_str(st.parts[i])
+    }
+    let code_s = std.bytes.Bytes.into_str_lossy(move code)
+
+    let out = std.bytes.Bytes.with_capacity(code_s.len() + 2048u64)
+    if code_s.contains("FlowRow(") || code_s.contains("FlowRow {") { out.push_str("@file:OptIn(ExperimentalLayoutApi::class)\n\n") }
+    cg_kt_imports(code_s, mut out)
+    out.push_byte('\n')
+    for i in 0u64..fonts.len() {
+        let fam = cg_comment_safe(fonts[i])
+        out.push_str("// Font \"$fam\" is not on Android by default: add it under res/font and pass fontFamily to its Text.\n")
+        warns.push("Font '$fam' is not on Android by default; the Text falls back to the system font.")
+    }
+    out.push_str(code_s)
+    out.push_byte('\n')
+    if !(n.kind is .Page) && n.w >= 1.0 && n.h >= 1.0 {
+        let pw = geom.clamp_f64(std.f64.ceil(n.w), 1.0, 2000.0).to_u64()
+        let ph = geom.clamp_f64(std.f64.ceil(n.h), 1.0, 2000.0).to_u64()
+        out.push_str("@Preview(showBackground = true, widthDp = $pw, heightDp = $ph)\n")
+    } else {
+        out.push_str("@Preview(showBackground = true)\n")
+    }
+    out.push_str("@Composable\nprivate fun ${name}Preview() {\n    $name()\n}\n")
+    if budget.truncated {
+        out.push_str("// ${cc_trunc_msg(budget)}\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Generates a Jetpack Compose `@Composable` and its `@Preview` for `id` and its visible subtree.
+pub fn gen_compose(d: doc.Doc, id: geom.NodeId) -> str {
+    gen_code_limited(d, id, "compose", 0u32)
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "gen_code emits a Compose composable with layout, tokens, and a preview" {
+    let d = doc.Doc.new("kt1", "Compose", 1u64)
+    let page = d.pages[0u64]
+
+    let col_id = d.alloc_id()
+    d.collections.push(doc.VarCollection {
+        id: col_id, name: "Theme",
+        modes: [doc.VarMode { id: "m1", name: "Light" }],
+        default_mode: "m1",
+    })
+    let bg_var = d.alloc_id()
+    d.variables.push(doc.Variable {
+        id: bg_var, collection_id: col_id, name: "color/surface", kind: .Color,
+        values: [doc.VarValue { mode_id: "m1", raw: "#faf1e6" }],
+    })
+
+    let card = doc.Node.new(geom.NodeId.none(), .Frame, "Pricing Card")
+    card.w = 320.0; card.h = 200.0
+    card.radii = geom.Radii { tl: 12.0, tr: 12.0, br: 12.0, bl: 12.0, smoothing: 0.0 }
+    card.clip_content = true
+    card.layout.mode = .Vertical
+    card.layout.gap = 12.0
+    card.layout.pad = geom.Insets.xy(20.0, 16.0)
+    card.layout.sizing_h = .Hug
+    card.layout.align_cross = .Center
+    let bg = doc.Paint.solid(geom.Color.rgb_u32(0xfaf1e6u32))
+    bg.var_id = bg_var
+    card.fills.push(move bg)
+    card.strokes.push(doc.Stroke.solid(geom.Color.rgb_u32(0xa08062u32), 1.0, .Inside))
+    let cid = d.add_node(page, move card)
+
+    let title = doc.Node.new(geom.NodeId.none(), .Text, "Title")
+    title.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x2e2420u32)))
+    title.text = .Some(doc.TextData {
+        content: r"Pro $20/mo",
+        style: doc.TextStyle { font_family: "Roboto", font_size: 24.0, font_weight: 700u16, line_height: 32.0, line_height_auto: false },
+    })
+    let _ = d.add_node(cid, move title)
+
+    let row = doc.Node.new(geom.NodeId.none(), .Frame, "Actions")
+    row.layout.mode = .Horizontal
+    row.layout.gap = 8.0
+    row.layout.sizing_w = .Fill
+    row.layout.sizing_h = .Hug
+    row.layout.align_main = .End
+    let rid = d.add_node(cid, move row)
+    let grow = doc.Node.new(geom.NodeId.none(), .Rect, "Grow")
+    grow.w = 40.0; grow.h = 40.0
+    grow.layout.sizing_w = .Fill
+    grow.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x3e5c43u32)))
+    let _ = d.add_node(rid, move grow)
+
+    let r = gen_code_with_warnings(d, cid, "compose")
+    assert r.warnings.is_empty()
+    let kt = r.code
+    assert kt.contains("import androidx.compose.runtime.Composable\n")
+    assert kt.contains("import androidx.compose.foundation.layout.Column\n")
+    assert kt.contains("import androidx.compose.foundation.layout.Row\n")
+    assert kt.contains("import androidx.compose.ui.unit.dp\n") && kt.contains("import androidx.compose.ui.unit.sp\n")
+    assert !kt.contains("import androidx.compose.foundation.Canvas")
+    assert kt.contains("@Composable\nfun PricingCard(modifier: Modifier = Modifier) {\n    Column(\n        modifier = modifier\n")
+    assert kt.contains(".width(320.dp)") && !kt.contains(".height(200.dp)")
+    assert kt.contains(".clip(RoundedCornerShape(12.dp))")
+    assert kt.contains(".background(Color(0xFFFAF1E6) /* color/surface */)")
+    assert kt.contains(".border(1.dp, Color(0xFFA08062), RoundedCornerShape(12.dp))")
+    assert kt.contains(".padding(horizontal = 20.dp, vertical = 16.dp),")
+    assert kt.contains("verticalArrangement = Arrangement.spacedBy(12.dp),")
+    assert kt.contains("horizontalAlignment = Alignment.CenterHorizontally,")
+    assert kt.contains("text = \"Pro \\$$20/mo\",")
+    assert kt.contains("color = Color(0xFF2E2420),") && kt.contains("fontSize = 24.sp,")
+    assert kt.contains("fontWeight = FontWeight.Bold,") && kt.contains("lineHeight = 32.sp,")
+    // The theme's default tracking is set back to the design's, and a set line height needs no style.
+    assert kt.contains("letterSpacing = 0.sp,") && !kt.contains("LocalTextStyle")
+    // A frame whose children stay inside it does not write its default clip.
+    assert kt.contains("modifier = Modifier.fillMaxWidth(),") && !kt.contains("clipToBounds")
+    assert kt.contains("horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),")
+    // Fill on a row's main axis is a weight; its fixed height stays.
+    assert kt.contains(".height(40.dp)") && kt.contains(".weight(1f)")
+    assert kt.contains("@Preview(showBackground = true, widthDp = 320, heightDp = 200)\n@Composable\nprivate fun PricingCardPreview() {\n    PricingCard()\n}\n")
+    assert cg_test_count_sub(kt, "{") == cg_test_count_sub(kt, "}")
+    assert cg_test_count_sub(kt, "(") == cg_test_count_sub(kt, ")")
+    assert gen_compose(d, cid) == kt
+    assert gen_code(d, cid, "android") == kt && gen_code(d, cid, "kotlin") == kt
+}
+
+test "gen_code keeps free positions, vectors, and truncation balanced in Compose" {
+    let d = doc.Doc.new("kt2", "Free", 1u64)
+    let page = d.pages[0u64]
+    let card = doc.Node.new(geom.NodeId.none(), .Frame, "Card")
+    card.w = 300.0; card.h = 200.0
+    card.fills.push(doc.Paint.solid(geom.Color.white()))
+    let cid = d.add_node(page, move card)
+
+    let arr = doc.Node.new(geom.NodeId.none(), .Vector, "Arrow")
+    arr.x = 20.0; arr.y = 30.0; arr.w = 40.0; arr.h = 40.0
+    arr.vector = .Some(vector.parse_svg_d("M 0 20 L 40 0 L 40 40 Z"))
+    arr.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xff0000u32)))
+    let _ = d.add_node(cid, move arr)
+
+    let ring = doc.Node.new(geom.NodeId.none(), .Vector, "StrokedCurve")
+    ring.x = 80.0; ring.y = 10.0; ring.w = 40.0; ring.h = 40.0
+    let rvd = vector.parse_svg_d("M 0 20 C 0 0 40 0 40 20 Q 20 40 0 20 Z")
+    rvd.fill_rule = .EvenOdd
+    ring.vector = .Some(move rvd)
+    ring.strokes.push(doc.Stroke { paint: doc.Paint.solid(geom.Color.black()), weight: 2.0, cap_start: .Round, join: .Round })
+    let _ = d.add_node(cid, move ring)
+
+    let dot = doc.Node.new(geom.NodeId.none(), .Ellipse, "Dot")
+    dot.x = 120.0; dot.y = 60.0; dot.w = 50.0; dot.h = 50.0
+    dot.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x00aaffu32)))
+    let _ = d.add_node(cid, move dot)
+
+    let txt = doc.Node.new(geom.NodeId.none(), .Text, "Title")
+    txt.x = 20.0; txt.y = 140.0
+    txt.text = .Some(doc.TextData { content: "Hello" })
+    txt.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x111111u32)))
+    let _ = d.add_node(cid, move txt)
+
+    let r = gen_code_with_warnings(d, cid, "compose")
+    let kt = r.code
+    assert kt.contains("    Box(\n        modifier = modifier\n            .size(width = 300.dp, height = 200.dp)\n            .clipToBounds()\n            .background(Color(0xFFFFFFFF)),\n    ) {\n")
+    // The text's default box reaches past the card, so the card's clip is written.
+    assert kt.contains("import androidx.compose.ui.draw.clipToBounds\n")
+    assert kt.contains("Canvas(\n")
+    assert kt.contains(".offset(x = 20.dp, y = 30.dp)") && kt.contains(".size(40.dp)")
+    assert kt.contains("val path = Path().apply {")
+    assert kt.contains("moveTo(0f, 20f)") && kt.contains("lineTo(40f, 0f)") && kt.contains("close()")
+    assert kt.contains("fillType = PathFillType.EvenOdd")
+    assert kt.contains("cubicTo(0f, 0f, 40f, 0f, 40f, 20f)")
+    // The quadratic segment is written as its cubic.
+    assert kt.contains("cubicTo(26.67f, 33.33f, 13.33f, 33.33f, 0f, 20f)")
+    assert kt.contains("scale(density, pivot = Offset.Zero) {")
+    assert kt.contains("drawPath(path, Color(0xFFFF0000))")
+    assert kt.contains("drawPath(path, Color(0xFF000000), style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))")
+    assert kt.contains(".background(Color(0xFF00AAFF), CircleShape)")
+    assert kt.contains(".offset(x = 20.dp, y = 140.dp)")
+    // A text with no line height of its own does not take the theme's.
+    assert kt.contains("style = LocalTextStyle.current.copy(lineHeight = TextUnit.Unspecified),")
+    assert kt.contains("import androidx.compose.material3.LocalTextStyle\n") && kt.contains("import androidx.compose.ui.unit.TextUnit\n")
+    assert kt.contains("import androidx.compose.ui.graphics.drawscope.scale\n")
+    assert kt.contains("import androidx.compose.foundation.shape.CircleShape\n")
+    // The default family is not Android's: the file says so once, and so does a warning.
+    assert kt.contains("// Font \"Inter\" is not on Android by default")
+    assert r.warnings.len() == 1u64 && r.warnings[0u64].contains("Inter")
+    assert cg_test_count_sub(kt, "{") == cg_test_count_sub(kt, "}")
+    assert cg_test_count_sub(kt, "(") == cg_test_count_sub(kt, ")")
+
+    let note2 = "Preview truncated at 2 layers. Select a smaller layer to inspect more."
+    let kt2 = gen_code_limited(d, cid, "compose", 2u32)
+    assert kt2.ends_with("// $note2\n")
+    assert kt2.contains("Canvas(") && !kt2.contains("EvenOdd") && !kt2.contains("CircleShape")
+    assert cg_test_count_sub(kt2, "{") == cg_test_count_sub(kt2, "}")
+    let note1 = "Preview truncated at 1 layer. Select a smaller layer to inspect more."
+    let kt1 = gen_code_limited(d, cid, "compose", 1u32)
+    assert kt1.ends_with("// $note1\n") && !kt1.contains("Canvas(")
+    assert cg_test_count_sub(kt1, "{") == cg_test_count_sub(kt1, "}")
+    assert gen_code_limited(d, cid, "compose", 100u32) == kt
+}
+
+test "gen_code moves large frames into their own composables in Compose" {
+    let d = doc.Doc.new("kt3", "Parts", 1u64)
+    let page = d.pages[0u64]
+    let screen = doc.Node.new(geom.NodeId.none(), .Frame, "Screen")
+    screen.w = 300.0; screen.h = 900.0
+    screen.layout.mode = .Vertical
+    screen.layout.gap = 0.0
+    let sid = d.add_node(page, move screen)
+
+    // Two sections that read the same, one that differs, and one named like an import.
+    let names: [str; 4] = ["Section", "Section", "Other", "Row"]
+    for k in 0u64..names.len() {
+        let sec = doc.Node.new(geom.NodeId.none(), .Frame, names[k])
+        sec.layout.mode = .Vertical
+        sec.layout.gap = 4.0
+        sec.layout.sizing_w = .Fill
+        sec.layout.sizing_h = .Hug
+        sec.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xf2ede4u32)))
+        let cid = d.add_node(sid, move sec)
+        for j in 0u64..12u64 {
+            let line = doc.Node.new(geom.NodeId.none(), .Rect, "Line")
+            line.w = 120.0 - (if k == 0u64 { 0.0 } else { (k - 1u64).to_f64() * 20.0 })
+            line.h = 8.0
+            line.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x2e2420u32)))
+            let _ = d.add_node(cid, move line)
+        }
+    }
+
+    let kt = gen_code(d, sid, "compose")
+    assert kt.contains("@Composable\nfun Screen(modifier: Modifier = Modifier) {\n")
+    assert cg_test_count_sub(kt, "        Section(modifier = Modifier.fillMaxWidth())\n") == 2u64
+    assert cg_test_count_sub(kt, "private fun Section(modifier: Modifier = Modifier) {") == 1u64
+    assert kt.contains("        Other(modifier = Modifier.fillMaxWidth())\n") && kt.contains("private fun Other(modifier: Modifier = Modifier) {")
+    // A layer named like an import gets a name of its own.
+    assert kt.contains("        RowLayer(modifier = Modifier.fillMaxWidth())\n") && kt.contains("private fun RowLayer(")
+    // The caller places the part; the part keeps its paint.
+    assert kt.contains("    Column(\n        modifier = modifier.background(Color(0xFFF2EDE4)),\n        verticalArrangement = Arrangement.spacedBy(4.dp),\n    ) {\n")
+    assert cg_test_count_sub(kt, "@Composable") == 5u64
+    assert kt.ends_with("private fun ScreenPreview() {\n    Screen()\n}\n")
+    assert cg_test_count_sub(kt, "{") == cg_test_count_sub(kt, "}")
+    assert cg_test_count_sub(kt, "(") == cg_test_count_sub(kt, ")")
+
+    // A layer named like an import cannot be the root's name either.
+    let lone = doc.Node.new(geom.NodeId.none(), .Frame, "Text")
+    lone.w = 10.0; lone.h = 10.0
+    let lid = d.add_node(page, move lone)
+    assert gen_code(d, lid, "compose").contains("fun TextView(modifier: Modifier = Modifier) {")
+
+    // A label centered in a fixed box keeps its vertical alignment, and a shader fill says what it became.
+    let chip = doc.Node.new(geom.NodeId.none(), .Frame, "Chip")
+    chip.w = 110.0; chip.h = 38.0
+    let grain = doc.Paint.solid(geom.Color.rgb_u32(0x161619u32))
+    grain.kind = .Shader
+    chip.fills.push(move grain)
+    let chid = d.add_node(page, move chip)
+    let lbl = doc.Node.new(geom.NodeId.none(), .Text, "Label")
+    lbl.w = 110.0; lbl.h = 38.0
+    lbl.text = .Some(doc.TextData {
+        content: "GAIN", style: doc.TextStyle { font_family: "Roboto" },
+        align_h: .Center, align_v: .Middle, auto_resize: .Fixed,
+    })
+    let _ = d.add_node(chid, move lbl)
+    let cr = gen_code_with_warnings(d, chid, "compose")
+    assert cr.code.contains(".size(width = 110.dp, height = 38.dp)\n")
+    assert cr.code.contains(".wrapContentHeight(Alignment.CenterVertically),\n")
+    assert cr.code.contains("import androidx.compose.foundation.layout.wrapContentHeight\n")
+    assert cr.code.contains("import androidx.compose.ui.Alignment\n")
+    assert cr.code.contains(".background(Color(0xFF161619))")
+    assert cr.warnings.len() == 1u64 && cr.warnings[0u64].contains("Chip") && cr.warnings[0u64].contains("solid color")
+
+    // A truncating text keeps its box, and ends with an ellipsis after its line count.
+    let cut = doc.Node.new(geom.NodeId.none(), .Text, "Cut")
+    cut.w = 200.0; cut.h = 20.0
+    cut.text = .Some(doc.TextData {
+        content: "A long line", style: doc.TextStyle { font_family: "Roboto" }, auto_resize: .Truncate, max_lines: 1u32,
+    })
+    let cut_id = d.add_node(page, move cut)
+    let ck = gen_code(d, cut_id, "compose")
+    assert ck.contains("modifier = modifier.size(width = 200.dp, height = 20.dp),\n")
+    assert ck.contains("overflow = TextOverflow.Ellipsis,\n") && ck.contains("maxLines = 1,\n")
+}

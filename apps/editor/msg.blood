@@ -253,6 +253,7 @@ pub enum CodeLang {
     Tailwind
     React
     SwiftUi
+    Compose
     BloodUi
     Tokens
 }
@@ -260,21 +261,21 @@ pub enum CodeLang {
 pub fn CodeLang.label(l: CodeLang) -> str {
     match l {
         .Css => "CSS", .Html => "HTML", .Tailwind => "Tailwind",
-        .React => "React", .SwiftUi => "SwiftUI", .BloodUi => "Blood", .Tokens => "Tokens",
+        .React => "React", .SwiftUi => "SwiftUI", .Compose => "Compose", .BloodUi => "Blood", .Tokens => "Tokens",
     }
 }
 
 pub fn CodeLang.from_index(i: u32) -> CodeLang {
     match i {
         0u32 => .Css, 1u32 => .Html, 2u32 => .Tailwind, 3u32 => .React,
-        4u32 => .SwiftUi, 5u32 => .BloodUi, _ => .Tokens,
+        4u32 => .SwiftUi, 5u32 => .Compose, 6u32 => .BloodUi, _ => .Tokens,
     }
 }
 
 pub fn CodeLang.index(l: CodeLang) -> u32 {
     match l {
         .Css => 0u32, .Html => 1u32, .Tailwind => 2u32, .React => 3u32,
-        .SwiftUi => 4u32, .BloodUi => 5u32, .Tokens => 6u32,
+        .SwiftUi => 4u32, .Compose => 5u32, .BloodUi => 6u32, .Tokens => 7u32,
     }
 }
 
